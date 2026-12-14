@@ -10,12 +10,12 @@ on:
       config:
         description: '内核配置文件（tb371fc/ 下）'
         required: true
-        default: 'config-v2.0.txt'
+        default: 'config-v2.2.txt'
         type: choice
         options:
-          - config-v2.0.txt
-          - config-v2.1.txt
           - config-v2.2.txt
+          - config-v2.1.txt
+          - config-v2.0.txt
           - config-n86.txt
       dt2w:
         description: '是否把 DT2W 相关 cmdline 追加进 boot（一般保持默认关闭）'
@@ -92,8 +92,9 @@ jobs:
           FW="$KV/firmware"
           ls -l "$FW"
 
-          # config 默认引用 /home/smith/t34/fw/tfa98xx_QS.cnt（私有，不在仓库）。
-          # 兜底策略：仓库仅有 YC.cnt，复制一份作为 QS.cnt，保证 EXTRA_FIRMWARE 能编译通过。
+          # config 引用 /home/smith/t34/fw 的 tfa98xx_QS.cnt（私有，不在仓库）。
+          # v2.2 的 EXTRA_FIRMWARE 需要 QS + YC 两个 .cnt；仓库自带 YC.cnt，
+          # 兜底策略：复制一份 YC.cnt 作为 QS.cnt，保证 EXTRA_FIRMWARE 能编译通过。
           # 注意：这会影响按 GPIO strap 选 QS 容器的硬件变体的功放补偿；如需完全一致，
           # 请把官方 tfa98xx_QS.cnt 放进仓库 firmware/ 目录后重跑。
           if [ ! -f "$FW/tfa98xx_QS.cnt" ]; then
