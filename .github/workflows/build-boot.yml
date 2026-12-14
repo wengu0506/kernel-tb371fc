@@ -125,10 +125,13 @@ jobs:
           set -e
           KV="$GITHUB_WORKSPACE"
           JOBS="${{ inputs.jobs }}"
-          FLAGS="ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- AS=aarch64-linux-gnu-as"
-          KC="KCFLAGS=-Wno-error -Wno-error=strict-prototypes -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=date-time -include $KV/drivers/staging/fw-api/fw/p226_compat.h"
-
-          make -C "$KV" -j"$JOBS" $FLAGS $KC DYNAMIC_SINGLE_CHIP=qca6390 Image
+          # 注意：KCFLAGS 必须作为单个带引号的 make 参数传入，不能放进变量再 $KC 展开，
+          # 否则其中的 -include 会被 shell 拆开、被 make 当成选项簇（-c 无效）导致 make 直接退出。
+          make -C "$KV" -j"$JOBS" \
+            ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- AS=aarch64-linux-gnu-as \
+            "KCFLAGS=-Wno-error -Wno-error=strict-prototypes -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=date-time -include $KV/drivers/staging/fw-api/fw/p226_compat.h" \
+            DYNAMIC_SINGLE_CHIP=qca6390 Image
 
           echo "--- banner ---"
           strings "$KV/arch/arm64/boot/Image" | grep -m1 'Linux version'
