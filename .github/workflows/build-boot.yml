@@ -119,6 +119,26 @@ jobs:
           # Makefile 默认 CC=python2 gcc-wrapper.py，必须显式用 clang 绕过（本机无 python2）
           make -C "$KV" ARCH=arm64 CC=clang olddefconfig
 
+      # ---------- 修复仓库内指向作者本机绝对路径的坏 symlink ----------
+      - name: Fix techpack absolute symlinks
+        run: |
+          set -e
+          KV="$GITHUB_WORKSPACE"
+          # techpack/audio/soc/{core.h,pinctrl-utils.h} 是指向作者本机
+          # /home/smith/.../drivers/pinctrl/ 的绝对 symlink，CI 上目标不存在，
+          # clang 编译 pinctrl-wcd.c 时报 'core.h' file not found。
+          # 用仓库内 drivers/pinctrl/ 的真实同名头文件替换（链接的本意）。
+          SOC="$KV/techpack/audio/soc"
+          for h in core.h pinctrl-utils.h; do
+            # 坏 symlink 指向不存在的目标时 -f 为假；用仓库内真实头文件替换
+            if [ ! -f "$SOC/$h" ] && [ -f "$KV/drivers/pinctrl/$h" ]; then
+              echo "replace broken symlink: techpack/audio/soc/$h"
+              rm -f "$SOC/$h"
+              cp "$KV/drivers/pinctrl/$h" "$SOC/$h"
+            fi
+          done
+          ls -l "$SOC/core.h" "$SOC/pinctrl-utils.h"
+
       # ---------- 编译内核 ----------
       - name: Build kernel Image
         run: |
