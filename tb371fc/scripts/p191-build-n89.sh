@@ -1,5 +1,6 @@
 #!/bin/bash
-# p191-build-n89.sh — v27n89 = n88 + p190 (auto OTG: sink attach -> host).
+# p191-build-n89.sh — v27n89 = n88 + p190; p190 auto-host gate reverted
+# for device-mode-first behaviour (issue #2).
 # p189 (trace INCLUDE paths) fixed the tree-move breakage; p187 reverted.
 # .config untouched => MODVERSIONS CRC stable; ksu.ko rebuilt in-tree.
 BASE=/mnt/d/work/code-work/project/devices/tb371fc
@@ -12,7 +13,7 @@ export PATH=$SNAP/bin:$PATH
 cd "$KV" || { echo NO_TREE; exit 1; }
 
 echo "--- patch state ---"
-grep -n "drop Lenovo's otg_state gate" drivers/usb/pd/policy_engine.c || { echo P190_MISSING; exit 1; }
+grep -n "if (0 != otg_state)" drivers/usb/pd/policy_engine.c || { echo P190_NOT_REVERTED; exit 1; }
 grep -E '^CONFIG_SYSVIPC=|^# CONFIG_SYSVIPC' .config
 
 make -j6 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang \

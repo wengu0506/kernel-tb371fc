@@ -340,6 +340,8 @@ struct dwc3_msm {
 	struct extcon_nb	*extcon;
 	int			ext_idx;
 	struct notifier_block	host_nb;
+	struct notifier_block	psy_nb;
+	struct delayed_work	psy_work;
 
 	atomic_t                in_p3;
 	unsigned int		lpm_to_suspend_delay;
@@ -3000,6 +3002,58 @@ static void dwc3_ext_event_notify(struct dwc3_msm *mdwc)
 	queue_delayed_work(mdwc->sm_usb_wq, &mdwc->sm_work, 0);
 }
 
+/* Track VBUS via the PMIC "usb" power supply when extcon is silent. */
+static void dwc3_msm_psy_update(struct dwc3_msm *mdwc)
+{
+	union power_supply_propval val;
+	bool present;
+
+	if (!mdwc->usb_psy || 1 != otg_state)
+		return;
+	if (power_supply_get_property(mdwc->usb_psy,
+			POWER_SUPPLY_PROP_PRESENT, &val))
+		return;
+
+	present = !!val.intval;
+	if (present == mdwc->vbus_active)
+		return;
+
+	mdwc->vbus_active = present;
+	if (present) {
+		mdwc->id_state = DWC3_ID_FLOAT;
+		set_bit(ID, &mdwc->inputs);
+		set_bit(B_SESS_VLD, &mdwc->inputs);
+	} else {
+		clear_bit(B_SESS_VLD, &mdwc->inputs);
+	}
+	queue_delayed_work(mdwc->sm_usb_wq, &mdwc->sm_work, 0);
+}
+
+static int dwc3_msm_psy_nb(struct notifier_block *nb, unsigned long event,
+		void *data)
+{
+	struct dwc3_msm *mdwc = container_of(nb, struct dwc3_msm, psy_nb);
+	struct power_supply *psy = data;
+
+	if (!psy || !psy->desc || !psy->desc->name ||
+			strcmp(psy->desc->name, "usb"))
+		return NOTIFY_OK;
+	if (1 != otg_state)
+		return NOTIFY_OK;
+
+	dwc3_msm_psy_update(mdwc);
+	return NOTIFY_OK;
+}
+
+static void dwc3_msm_psy_work(struct work_struct *w)
+{
+	struct dwc3_msm *mdwc = container_of(w, struct dwc3_msm, psy_work.work);
+
+	if (1 != otg_state)
+		return;
+	dwc3_msm_psy_update(mdwc);
+}
+
 static void dwc3_resume_work(struct work_struct *w)
 {
 	struct dwc3_msm *mdwc = container_of(w, struct dwc3_msm, resume_work);
@@ -3785,6 +3839,7 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	INIT_WORK(&mdwc->restart_usb_work, dwc3_restart_usb_work);
 	INIT_WORK(&mdwc->vbus_draw_work, dwc3_msm_vbus_draw_work);
 	INIT_DELAYED_WORK(&mdwc->sm_work, dwc3_otg_sm_work);
+	INIT_DELAYED_WORK(&mdwc->psy_work, dwc3_msm_psy_work);
 	INIT_DELAYED_WORK(&mdwc->perf_vote_work, msm_dwc3_perf_vote_work);
 	INIT_DELAYED_WORK(&mdwc->sdp_check, check_for_sdp_connection);
 
@@ -4131,21 +4186,21 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 			dwc->vbus_active = true;
 			break;
 		}
-        
-        if (0 == otg_state) {
-			//enable otg
-			mdwc->vbus_active = false;
-			mdwc->id_state = DWC3_ID_GROUND;
-		} else if (1 == otg_state) {
-			if (typec_attached && !typec_stat) {
-				mdwc->vbus_active = true;
-				mdwc->id_state = DWC3_ID_FLOAT;
-			} else {
+		/*
+		 * TB371FC: device mode is driven by the PMIC "usb" power
+		 * supply. Do not occupy D+/D- during probe; let APSD settle
+		 * first, then apply VBUS from psy_work or the notifier.
+		 */
+		if (1 == otg_state && !mdwc->usb_psy) {
+			mdwc->usb_psy = power_supply_get_by_name("usb");
+			if (mdwc->usb_psy) {
+				mdwc->psy_nb.notifier_call = dwc3_msm_psy_nb;
+				power_supply_reg_notifier(&mdwc->psy_nb);
 				mdwc->vbus_active = false;
 				mdwc->id_state = DWC3_ID_FLOAT;
+				schedule_delayed_work(&mdwc->psy_work,
+						msecs_to_jiffies(5000));
 			}
-		} else {
-			// do nothing
 		}
 
 		dwc3_ext_event_notify(mdwc);
@@ -4185,6 +4240,11 @@ static int dwc3_msm_remove(struct platform_device *pdev)
 		mdwc->dpdm_nb.notifier_call = NULL;
 	}
 
+	cancel_delayed_work_sync(&mdwc->psy_work);
+	if (mdwc->psy_nb.notifier_call) {
+		power_supply_unreg_notifier(&mdwc->psy_nb);
+		mdwc->psy_nb.notifier_call = NULL;
+	}
 	if (mdwc->usb_psy)
 		power_supply_put(mdwc->usb_psy);
 

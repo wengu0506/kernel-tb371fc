@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# DEPRECATED — reverted in-tree for issue #2 (device mode never attaches).
+# Do not run on current trees; the otg_state gate must stay restored.
 # p190-otg-autohost.py — v27n89: remove Lenovo's otg_state gate in
 # policy_engine.c start_usb_host() so a Type-C sink attach (keyboard)
 # auto-starts host mode via usbpd -> EXTCON_USB_HOST -> dwc3-msm.
