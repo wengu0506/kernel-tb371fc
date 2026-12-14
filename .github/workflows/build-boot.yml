@@ -116,7 +116,8 @@ jobs:
           echo "--- key config ---"
           grep -E '^CONFIG_(LOCALVERSION|EXTRA_FIRMWARE|EXTRA_FIRMWARE_DIR|QCA_CLD_WLAN|CNSS_QCA6390|VSERVICES_SERIAL|KALLSYMS|MODVERSIONS|KSU)=' "$KV/.config" || true
           # 生成默认配置（补齐 Kconfig 新增项），保持既有选择
-          make -C "$KV" ARCH=arm64 olddefconfig
+          # Makefile 默认 CC=python2 gcc-wrapper.py，必须显式用 clang 绕过（本机无 python2）
+          make -C "$KV" ARCH=arm64 CC=clang olddefconfig
 
       # ---------- 编译内核 ----------
       - name: Build kernel Image
