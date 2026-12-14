@@ -124,20 +124,31 @@ jobs:
         run: |
           set -e
           KV="$GITHUB_WORKSPACE"
-          # techpack/audio/soc/{core.h,pinctrl-utils.h} 是指向作者本机
-          # /home/smith/.../drivers/pinctrl/ 的绝对 symlink，CI 上目标不存在，
-          # clang 编译 pinctrl-wcd.c 时报 'core.h' file not found。
-          # 用仓库内 drivers/pinctrl/ 的真实同名头文件替换（链接的本意）。
-          SOC="$KV/techpack/audio/soc"
-          for h in core.h pinctrl-utils.h; do
-            # 坏 symlink 指向不存在的目标时 -f 为假；用仓库内真实头文件替换
-            if [ ! -f "$SOC/$h" ] && [ -f "$KV/drivers/pinctrl/$h" ]; then
-              echo "replace broken symlink: techpack/audio/soc/$h"
-              rm -f "$SOC/$h"
-              cp "$KV/drivers/pinctrl/$h" "$SOC/$h"
-            fi
-          done
-          ls -l "$SOC/core.h" "$SOC/pinctrl-utils.h"
+          # 仓库里有 3 个 symlink 指向作者本机绝对路径
+          #   /home/smith/kernels/tb371fc/android_kernel_lenovo_tb371fc/<repo-relative-path>
+          # CI 上目标不存在，clang 编译 techpack/audio 时报
+          # 'core.h' / 'soc/internal.h' file not found。
+          # 通用处理：扫描 techpack 下所有 symlink，把目标里的仓库根前缀剥离，
+          # 用仓库内对应的真实文件替换。
+          fixed=0
+          while IFS= read -r link; do
+            [ -L "$link" ] || continue
+            target=$(readlink "$link")
+            case "$target" in
+              /home/smith/*/android_kernel_lenovo_tb371fc/*)
+                rel=${target#*/android_kernel_lenovo_tb371fc/}
+                if [ -f "$KV/$rel" ]; then
+                  echo "fix symlink: ${link#$KV/} -> $rel"
+                  rm -f "$link"
+                  cp "$KV/$rel" "$link"
+                  fixed=$((fixed+1))
+                else
+                  echo "WARN: symlink target not in repo: $link -> $rel"
+                fi
+                ;;
+            esac
+          done < <(find "$KV/techpack" -type l)
+          echo "fixed $fixed broken absolute symlinks"
 
       # ---------- 编译内核 ----------
       - name: Build kernel Image
