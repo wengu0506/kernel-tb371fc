@@ -1,0 +1,223 @@
+name: Build TB371FC boot.img
+
+# 云编译联想小新 Pad Pro 12.7 (TB371FC / SM8250 kona) 自定义内核并打包成可刷入的 boot.img。
+# 触发方式：Actions 页面 -> "Build TB371FC boot.img" -> Run workflow（可选分支 / 配置）。
+# 产物：workflow run 页面的 Artifacts（Image、boot.img、校验信息），默认保留 90 天。
+
+on:
+  workflow_dispatch:
+    inputs:
+      config:
+        description: '内核配置文件（tb371fc/ 下）'
+        required: true
+        default: 'config-v2.0.txt'
+        type: choice
+        options:
+          - config-v2.0.txt
+          - config-v2.1.txt
+          - config-v2.2.txt
+          - config-n86.txt
+      dt2w:
+        description: '是否把 DT2W 相关 cmdline 追加进 boot（一般保持默认关闭）'
+        required: false
+        default: ''
+        type: string
+      jobs:
+        description: '并行编译线程数'
+        required: false
+        default: '4'
+        type: choice
+        options: ['2', '4', '6', '8']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          # 默认编译触发时的分支；Run workflow 可指定分支
+          ref: ${{ github.ref }}
+          fetch-depth: 1
+
+      - name: Show environment
+        run: |
+          echo "ref      = ${{ github.ref }}"
+          echo "sha      = ${{ github.sha }}"
+          echo "config   = ${{ inputs.config }}"
+          echo "jobs     = ${{ inputs.jobs }}"
+          nproc
+          df -h .
+
+      # ---------- 工具链：Ubuntu clang 21.1.x + aarch64-linux-gnu binutils ----------
+      - name: Install build dependencies
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            wget gnupg ca-certificates lsb-release software-properties-common \
+            build-essential flex bison libssl-dev libelf-dev \
+            bc cpio gzip device-tree-compiler rsync python3
+
+          # apt.llvm.org 提供 clang-21（与原厂 v2.0+ 出货横幅一致）
+          UBUNTU_CODENAME=$(. /etc/os-release && echo "$UBUNTU_CODENAME")
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/${UBUNTU_CODENAME}/ llvm-toolchain-${UBUNTU_CODENAME}-21 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-21.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-21 llvm-21 lld-21 \
+            binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
+
+          # 让 CC=clang 解析到 clang-21；binutils 走 aarch64-linux-gnu-*
+          sudo ln -sf /usr/bin/clang-21 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-21 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/llvm-nm-21 /usr/local/bin/llvm-nm
+          sudo ln -sf /usr/bin/ld.lld-21 /usr/local/bin/ld.lld
+
+          clang --version
+          aarch64-linux-gnu-ld --version | head -1
+
+      # ---------- 固件：config 里 EXTRA_FIRMWARE_DIR 是作者私有路径，这里重定向到仓库内 ----------
+      - name: Prepare firmware directory
+        run: |
+          set -e
+          KV="$GITHUB_WORKSPACE"
+          FW="$KV/firmware"
+          ls -l "$FW"
+
+          # config 默认引用 /home/smith/t34/fw/tfa98xx_QS.cnt（私有，不在仓库）。
+          # 兜底策略：仓库仅有 YC.cnt，复制一份作为 QS.cnt，保证 EXTRA_FIRMWARE 能编译通过。
+          # 注意：这会影响按 GPIO strap 选 QS 容器的硬件变体的功放补偿；如需完全一致，
+          # 请把官方 tfa98xx_QS.cnt 放进仓库 firmware/ 目录后重跑。
+          if [ ! -f "$FW/tfa98xx_QS.cnt" ]; then
+            echo "WARN: tfa98xx_QS.cnt not in repo; using tfa98xx_YC.cnt as fallback"
+            cp "$FW/tfa98xx_YC.cnt" "$FW/tfa98xx_QS.cnt"
+          fi
+          ls -l "$FW"/*.cnt
+
+      - name: Apply kernel config
+        run: |
+          set -e
+          KV="$GITHUB_WORKSPACE"
+          CFG="$KV/tb371fc/${{ inputs.config }}"
+          [ -f "$CFG" ] || { echo "config not found: $CFG"; exit 1; }
+          cp "$CFG" "$KV/.config"
+
+          # 把私有固件路径改成 CI 内的 firmware/ 目录
+          sed -i 's#^CONFIG_EXTRA_FIRMWARE_DIR=.*#CONFIG_EXTRA_FIRMWARE_DIR="firmware"#' "$KV/.config"
+
+          echo "--- key config ---"
+          grep -E '^CONFIG_(LOCALVERSION|EXTRA_FIRMWARE|EXTRA_FIRMWARE_DIR|QCA_CLD_WLAN|CNSS_QCA6390|VSERVICES_SERIAL|KALLSYMS|MODVERSIONS|KSU)=' "$KV/.config" || true
+          # 生成默认配置（补齐 Kconfig 新增项），保持既有选择
+          make -C "$KV" ARCH=arm64 olddefconfig
+
+      # ---------- 编译内核 ----------
+      - name: Build kernel Image
+        run: |
+          set -e
+          KV="$GITHUB_WORKSPACE"
+          JOBS="${{ inputs.jobs }}"
+          FLAGS="ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- AS=aarch64-linux-gnu-as"
+          KC="KCFLAGS=-Wno-error -Wno-error=strict-prototypes -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=date-time -include $KV/drivers/staging/fw-api/fw/p226_compat.h"
+
+          make -C "$KV" -j"$JOBS" $FLAGS $KC DYNAMIC_SINGLE_CHIP=qca6390 Image
+
+          echo "--- banner ---"
+          strings "$KV/arch/arm64/boot/Image" | grep -m1 'Linux version'
+          echo "--- image ---"
+          ls -l "$KV/arch/arm64/boot/Image"
+
+      - name: Gate checks (non-fatal warnings)
+        run: |
+          KV="$GITHUB_WORKSPACE"
+          echo "== diagnostic instrumentation must be absent =="
+          strings "$KV/arch/arm64/boot/Image" | grep -iE "t58|hidg ep0|recorder thread started" | head -5 || echo "OK: no instrumentation strings"
+          echo "== mmc_retune_hold relocation (should hit) =="
+          llvm-nm "$KV/drivers/mmc/core/core.o" 2>/dev/null | grep "U mmc_retune_hold" || echo "WARN: mmc_retune_hold not found"
+          echo "== VSERVICES_SERIAL =="
+          grep -E '^CONFIG_VSERVICES_SERIAL=' "$KV/.config" || true
+
+      # ---------- 下载基底 boot.img（提供 v2 头/ramdisk/DTB 尾），打包 ----------
+      - name: Download base boot.img and pack
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          KV="$GITHUB_WORKSPACE"
+          OUT="$KV/out"
+          mkdir -p "$OUT"
+
+          # 上游 v2.3 纯内核 boot 作为基底；repack 只取头/ramdisk/DTB 尾，内核换成新编的。
+          BASE_URL="https://github.com/smith-dog/kernel-tb371fc/releases/download/v2.3/boot-t105-pure-20261213.img"
+          echo "downloading base boot.img from $BASE_URL"
+          curl -fL --retry 3 --retry-delay 5 -o "$OUT/base.img" "$BASE_URL"
+          ls -l "$OUT/base.img"
+
+          APPEND="${{ inputs.dt2w }}"
+          if [ -n "$APPEND" ]; then
+            python3 "$KV/tb371fc/tools/repack_boot.py" "$OUT/base.img" \
+              "$KV/arch/arm64/boot/Image" "$OUT/boot.img" "" "" "$APPEND"
+          else
+            python3 "$KV/tb371fc/tools/repack_boot.py" "$OUT/base.img" \
+              "$KV/arch/arm64/boot/Image" "$OUT/boot.img" "" ""
+          fi
+
+          echo "--- verify packed boot ---"
+          python3 - "$OUT/boot.img" "$KV/arch/arm64/boot/Image" <<'PY'
+          import sys, struct, hashlib
+          img, ker = sys.argv[1], sys.argv[2]
+          d = open(img, 'rb').read()
+          assert d[:8] == b'ANDROID!', 'bad boot magic'
+          ks, rs, page = (struct.unpack('<I', d[o:o+4])[0] for o in (8, 16, 36))
+          embedded = hashlib.md5(d[page:page+ks]).hexdigest()
+          release = hashlib.md5(open(ker, 'rb').read()).hexdigest()
+          print(f'boot: kernel={ks} ramdisk={rs} page={page} size={len(d)}')
+          print(f'embedded_kernel_md5={embedded}  built_kernel_md5={release}')
+          assert embedded == release, 'kernel in boot.img does not match built Image'
+          print('BOOT_KERNEL_MATCH=OK')
+          PY
+
+      # ---------- 校验信息 ----------
+      - name: Collect checksums and metadata
+        run: |
+          set -e
+          KV="$GITHUB_WORKSPACE"
+          OUT="$KV/out"
+          {
+            echo "TB371FC kernel cloud build"
+            echo "ref: ${{ github.ref }}"
+            echo "sha: ${{ github.sha }}"
+            echo "config: ${{ inputs.config }}"
+            echo "date: $(date -u +%FT%TZ)"
+            echo "banner: $(strings "$KV/arch/arm64/boot/Image" | grep -m1 'Linux version')"
+            echo
+            echo "md5:"
+            md5sum "$KV/arch/arm64/boot/Image" "$OUT/boot.img"
+            echo "sha256:"
+            sha256sum "$KV/arch/arm64/boot/Image" "$OUT/boot.img"
+          } | tee "$OUT/BUILD-INFO.txt"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb371fc-boot-${{ github.sha }}
+          path: |
+            out/boot.img
+            out/BUILD-INFO.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload kernel Image separately
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb371fc-Image-${{ github.sha }}
+          path: arch/arm64/boot/Image
+          if-no-files-found: error
+          retention-days: 90
