@@ -95,6 +95,7 @@
 #include <linux/thread_info.h>
 #include <linux/cpufreq_times.h>
 #include <linux/scs.h>
+#include <linux/bpf.h>
 
 #include <asm/pgtable.h>
 #include <asm/pgalloc.h>
@@ -725,6 +726,7 @@ void __put_task_struct(struct task_struct *tsk)
 	cgroup_free(tsk);
 	task_numa_free(tsk, true);
 	security_task_free(tsk);
+	bpf_task_storage_free(tsk);
 	exit_creds(tsk);
 	delayacct_tsk_free(tsk);
 	put_signal_struct(tsk->signal);
@@ -1679,6 +1681,10 @@ static inline void rcu_copy_process(struct task_struct *p)
 	INIT_LIST_HEAD(&p->rcu_tasks_holdout_list);
 	p->rcu_tasks_idle_cpu = -1;
 #endif /* #ifdef CONFIG_TASKS_RCU */
+#ifdef CONFIG_TASKS_TRACE_RCU
+	p->trc_reader_nesting = 0;
+	INIT_LIST_HEAD(&p->trc_holdout_list);
+#endif /* #ifdef CONFIG_TASKS_TRACE_RCU */
 }
 
 static void __delayed_free_task(struct rcu_head *rhp)
@@ -1694,6 +1700,14 @@ static __always_inline void delayed_free_task(struct task_struct *tsk)
 		call_rcu(&tsk->rcu, __delayed_free_task);
 	else
 		free_task(tsk);
+}
+
+struct pid *pidfd_pid(const struct file *file)
+{
+	if (file->f_op == &pidfd_fops)
+		return file->private_data;
+
+	return ERR_PTR(-EBADF);
 }
 
 static int pidfd_release(struct inode *inode, struct file *file)
@@ -2026,6 +2040,11 @@ static __latent_entropy struct task_struct *copy_process(
 
 	p->pagefault_disabled = 0;
 
+#ifdef CONFIG_BPF_SYSCALL
+	RCU_INIT_POINTER(p->bpf_storage, NULL);
+	p->bpf_ctx = NULL;
+#endif
+
 #ifdef CONFIG_LOCKDEP
 	p->lockdep_depth = 0; /* no locks held yet */
 	p->curr_chain_key = 0;
@@ -2169,7 +2188,7 @@ static __latent_entropy struct task_struct *copy_process(
 	 */
 
 	p->start_time = ktime_get_ns();
-	p->real_start_time = ktime_get_boot_ns();
+	p->real_start_time = ktime_get_boottime_ns();
 
 	/*
 	 * Make it visible to the rest of the system, but dont wake it up yet.
@@ -2368,13 +2387,30 @@ struct task_struct *fork_idle(int cpu)
  * It copies the process, and if successful kick-starts
  * it and waits for it to finish using the VM if required.
  */
-long _do_fork(unsigned long clone_flags,
-	      unsigned long stack_start,
-	      unsigned long stack_size,
-	      int __user *parent_tidptr,
-	      int __user *child_tidptr,
-	      unsigned long tls)
+struct kernel_clone_args {
+	u64 flags;
+	int __user *pidfd;
+	int __user *child_tid;
+	int __user *parent_tid;
+	int exit_signal;
+	unsigned long stack;
+	unsigned long stack_size;
+	unsigned long tls;
+};
+
+/*
+ *  The core of fork/vfork/clone/clone3.  Kept separate from _do_fork() so
+ *  that clone3 can pass struct clone_args through without reshaping all
+ *  the legacy callers of _do_fork().
+ */
+long kernel_clone(struct kernel_clone_args *kargs)
 {
+	unsigned long clone_flags = kargs->flags;
+	unsigned long stack_start = kargs->stack;
+	unsigned long stack_size = kargs->stack_size;
+	unsigned long tls = kargs->tls;
+	int __user *parent_tidptr = kargs->parent_tid;
+	int __user *child_tidptr = kargs->child_tid;
 	struct completion vfork;
 	struct pid *pid;
 	struct task_struct *p;
@@ -2398,6 +2434,9 @@ long _do_fork(unsigned long clone_flags,
 		if (likely(!ptrace_event_enabled(current, trace)))
 			trace = 0;
 	}
+
+	if (kargs->exit_signal)
+		clone_flags = (clone_flags & ~CSIGNAL) | kargs->exit_signal;
 
 	p = copy_process(clone_flags, stack_start, stack_size, parent_tidptr,
 			 child_tidptr, NULL, trace, tls, NUMA_NO_NODE);
@@ -2441,6 +2480,64 @@ long _do_fork(unsigned long clone_flags,
 	return nr;
 }
 
+/* Legacy wrapper: keeps _do_fork() ABI for fork/vfork/clone/kernel_thread. */
+long _do_fork(unsigned long clone_flags,
+	      unsigned long stack_start,
+	      unsigned long stack_size,
+	      int __user *parent_tidptr,
+	      int __user *child_tidptr,
+	      unsigned long tls)
+{
+	struct kernel_clone_args args = {
+		.flags		= clone_flags,
+		.stack		= stack_start,
+		.stack_size	= stack_size,
+		.parent_tid	= parent_tidptr,
+		.child_tid	= child_tidptr,
+		.tls		= tls,
+	};
+	return kernel_clone(&args);
+}
+
+static long clone3_check_args(const struct clone_args __user *uargs, size_t size)
+{
+	if (unlikely(size < sizeof(struct clone_args)))
+		return -EINVAL;
+	/* copy_from_user() below validates the user range */
+	return 0;
+}
+
+SYSCALL_DEFINE2(clone3, struct clone_args __user *, uargs, size_t, size)
+{
+	struct kernel_clone_args args = { };
+	struct clone_args kargs;
+	int err;
+
+	err = clone3_check_args(uargs, size);
+	if (err)
+		return err;
+
+	if (copy_from_user(&kargs, uargs, sizeof(kargs)))
+		return -EFAULT;
+
+	/* 4.19 copy_process() validates clone flags; only reject what clone3
+	 * cannot express on this base (set_tid/cgroup handled below). */
+	if (kargs.set_tid || kargs.set_tid_size)
+		return -EINVAL;	/* 4.19 无 set_tid 支持 */
+	if (kargs.cgroup)
+		return -EINVAL;	/* 4.19 无 clone3 cgroup 支持 */
+
+	args.flags		= kargs.flags;
+	args.pidfd		= (int __user *)(unsigned long)kargs.pidfd;
+	args.child_tid		= (int __user *)(unsigned long)kargs.child_tid;
+	args.parent_tid		= (int __user *)(unsigned long)kargs.parent_tid;
+	args.exit_signal	= kargs.exit_signal;
+	args.stack		= kargs.stack;
+	args.stack_size		= kargs.stack_size;
+	args.tls		= kargs.tls;
+
+	return kernel_clone(&args);
+}
 #ifndef CONFIG_HAVE_COPY_THREAD_TLS
 /* For compatibility with architectures that call do_fork directly rather than
  * using the syscall entry points below. */
